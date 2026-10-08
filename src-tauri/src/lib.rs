@@ -1,14 +1,19 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
+mod input;
+use input::InputQueue;
 use serde::{Deserialize, Serialize};
 use ssh2::{CheckResult, ErrorCode, KnownHostFileKind, Session};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     net::{TcpStream, ToSocketAddrs},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -54,10 +59,9 @@ enum Command {
     Input(Vec<u8>),
     Resize(u32, u32),
     ListDirectory(String),
-    Close,
 }
 #[derive(Default)]
-struct Registry(Mutex<HashMap<String, Sender<Command>>>);
+struct Registry(Mutex<HashMap<String, (Sender<Command>, Arc<AtomicBool>)>>);
 #[derive(Clone, Default)]
 struct CredentialCache(Arc<Mutex<HashMap<String, String>>>);
 #[derive(Serialize)]
@@ -249,19 +253,10 @@ fn ssh_would_block(error: &ssh2::Error) -> bool {
     matches!(error.code(), ErrorCode::Session(-37))
 }
 
-fn retryable_transport_io(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
-    ) || error.to_string().to_lowercase().contains("transport read")
-}
-
-fn worker(
-    app: AppHandle,
-    r: ConnectRequest,
-    rx: Receiver<Command>,
-    credentials: CredentialCache,
-) -> Result<(), String> {
+fn authenticated_session(
+    r: &ConnectRequest,
+    credentials: &CredentialCache,
+) -> Result<Session, String> {
     let address = format!("{}:{}", r.host, r.port)
         .to_socket_addrs()
         .map_err(|e| format!("DNS lookup failed: {e}"))?
@@ -271,11 +266,69 @@ fn worker(
         .map_err(|e| format!("Connection failed: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
     let mut ssh = Session::new().map_err(|e| e.to_string())?;
+    ssh.set_timeout(12000);
     ssh.set_tcp_stream(tcp);
     ssh.handshake()
         .map_err(|e| format!("Handshake failed: {e}"))?;
-    verify(&ssh, &r)?;
-    auth(&ssh, &r, &credentials)?;
+    verify(&ssh, r)?;
+    auth(&ssh, r, credentials)?;
+    Ok(ssh)
+}
+
+fn worker(
+    app: AppHandle,
+    r: ConnectRequest,
+    rx: Receiver<Command>,
+    credentials: CredentialCache,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let ssh = authenticated_session(&r, &credentials)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    // SFTP gets its own transport so an unsupported or slow subsystem cannot stop typing.
+    let (directory_tx, directory_rx) = bounded::<String>(1);
+    let directory_app = app.clone();
+    let directory_request = r.clone();
+    let directory_cancelled = cancelled.clone();
+    thread::spawn(move || {
+        let mut directory_ssh = None;
+        while let Ok(path) = directory_rx.recv() {
+            if directory_cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            let listing = (|| {
+                if directory_ssh.is_none() {
+                    directory_ssh = Some(authenticated_session(&directory_request, &credentials)?);
+                }
+                list_directory(directory_ssh.as_ref().unwrap(), &path)
+            })();
+            if directory_cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            match listing {
+                Ok(value) => event(
+                    &directory_app,
+                    &directory_request.session_id,
+                    "directory",
+                    serde_json::to_string(&value).ok(),
+                    None,
+                    None,
+                ),
+                Err(message) => {
+                    directory_ssh = None;
+                    event(
+                        &directory_app,
+                        &directory_request.session_id,
+                        "directoryError",
+                        None,
+                        Some(message),
+                        None,
+                    );
+                }
+            }
+        }
+    });
     let mut channel = ssh.channel_session().map_err(|e| e.to_string())?;
     channel
         .request_pty("xterm-256color", None, Some((r.cols, r.rows, 0, 0)))
@@ -284,111 +337,68 @@ fn worker(
     ssh.set_blocking(false);
     event(&app, &r.session_id, "connected", None, None, None);
     let mut buf = [0u8; 16384];
-    let mut pending_input = VecDeque::<u8>::new();
+    let mut pending_input = InputQueue::default();
     let mut pending_resize = None::<(u32, u32)>;
-    let mut transient_transport_failures = 0u16;
+    let mut active_resize = None;
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         for _ in 0..64 {
+            if pending_input.bytes >= 65536 {
+                break;
+            }
             let Ok(cmd) = rx.try_recv() else { break };
             match cmd {
-                Command::Input(value) => pending_input.extend(value),
+                Command::Input(value) => pending_input.push(value),
                 Command::Resize(cols, rows) => pending_resize = Some((cols, rows)),
                 Command::ListDirectory(path) => {
-                    ssh.set_blocking(true);
-                    let listing = list_directory(&ssh, &path);
-                    ssh.set_blocking(false);
-                    match listing {
-                        Ok(value) => event(
-                            &app,
-                            &r.session_id,
-                            "directory",
-                            serde_json::to_string(&value).ok(),
-                            None,
-                            None,
-                        ),
-                        Err(message) => event(
+                    if directory_tx.try_send(path).is_err() {
+                        event(
                             &app,
                             &r.session_id,
                             "directoryError",
                             None,
-                            Some(message),
+                            Some("Explorer is busy; try again shortly.".into()),
                             None,
-                        ),
+                        );
                     }
-                }
-                Command::Close => {
-                    channel.close().ok();
-                    return Ok(());
                 }
             }
         }
 
-        if let Some((cols, rows)) = pending_resize {
+        if active_resize.is_none() && pending_input.bytes == 0 {
+            active_resize = pending_resize.take();
+        }
+        if let Some((cols, rows)) = active_resize {
             match channel.request_pty_size(cols, rows, None, None) {
-                Ok(()) => pending_resize = None,
+                Ok(()) => active_resize = None,
                 Err(error) if ssh_would_block(&error) => {}
-                Err(error)
-                    if error.to_string().to_lowercase().contains("transport read")
-                        && transient_transport_failures < 250 =>
-                {
-                    transient_transport_failures += 1;
-                }
                 Err(error) => return Err(format!("Terminal resize failed: {error}")),
             }
         }
 
-        if !pending_input.is_empty() {
-            let contiguous = pending_input.make_contiguous();
-            let write_count = contiguous.len().min(16384);
-            match channel.write(&contiguous[..write_count]) {
-                Ok(0) => {}
-                Ok(written) => {
-                    transient_transport_failures = 0;
-                    pending_input.drain(..written);
-                    if pending_input.is_empty() {
-                        match channel.flush() {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                            Err(error)
-                                if retryable_transport_io(&error)
-                                    && transient_transport_failures < 250 =>
-                            {
-                                transient_transport_failures += 1;
-                            }
-                            Err(error) => return Err(format!("Write failed: {error}")),
-                        }
-                    }
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error)
-                    if retryable_transport_io(&error) && transient_transport_failures < 250 =>
-                {
-                    transient_transport_failures += 1;
-                }
-                Err(error) => return Err(format!("Write failed: {error}")),
-            }
+        if active_resize.is_none() {
+            pending_input
+                .write(&mut channel, false)
+                .map_err(|error| format!("Write failed: {error}"))?;
         }
 
         match channel.read(&mut buf) {
             Ok(0) if channel.eof() => return Ok(()),
             Ok(0) => {
-                transient_transport_failures = 0;
                 thread::sleep(Duration::from_millis(4));
             }
-            Ok(n) => {
-                transient_transport_failures = 0;
-                event(
-                    &app,
-                    &r.session_id,
-                    "data",
-                    Some(B64.encode(&buf[..n])),
-                    None,
-                    None,
-                )
-            }
+            Ok(n) => event(
+                &app,
+                &r.session_id,
+                "data",
+                Some(B64.encode(&buf[..n])),
+                None,
+                None,
+            ),
             Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(8)),
-            Err(error) if retryable_transport_io(&error) && transient_transport_failures < 250 => {
-                transient_transport_failures += 1;
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
                 thread::sleep(Duration::from_millis(8));
             }
             Err(error) => return Err(format!("Read failed: {error}")),
@@ -399,6 +409,7 @@ fn serial_worker(
     app: AppHandle,
     request: SerialConnectRequest,
     rx: Receiver<Command>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<(), String> {
     use serialport::{DataBits, FlowControl, Parity, StopBits};
 
@@ -437,14 +448,18 @@ fn serial_worker(
 
     event(&app, &request.session_id, "connected", None, None, None);
     let mut buf = [0u8; 16384];
+    let mut pending_input = InputQueue::default();
     loop {
-        while let Ok(command) = rx.try_recv() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        for _ in 0..64 {
+            if pending_input.bytes >= 65536 {
+                break;
+            }
+            let Ok(command) = rx.try_recv() else { break };
             match command {
-                Command::Input(value) => {
-                    port.write_all(&value)
-                        .map_err(|e| format!("Serial write failed: {e}"))?;
-                    port.flush().ok();
-                }
+                Command::Input(value) => pending_input.push(value),
                 Command::Resize(_, _) => {}
                 Command::ListDirectory(_) => event(
                     &app,
@@ -454,9 +469,11 @@ fn serial_worker(
                     Some("File Explorer is only available for SSH sessions".into()),
                     None,
                 ),
-                Command::Close => return Ok(()),
             }
         }
+        pending_input
+            .write(&mut port, true)
+            .map_err(|e| format!("Serial write failed: {e}"))?;
         match port.read(&mut buf) {
             Ok(0) => thread::sleep(Duration::from_millis(4)),
             Ok(count) => event(
@@ -468,8 +485,10 @@ fn serial_worker(
                 None,
             ),
             Err(error)
-                if error.kind() == ErrorKind::TimedOut || error.kind() == ErrorKind::WouldBlock => {
-            }
+                if matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) => {}
             Err(error) => return Err(format!("Serial read failed: {error}")),
         }
     }
@@ -481,16 +500,17 @@ fn connect_ssh(
     credentials: State<CredentialCache>,
     request: ConnectRequest,
 ) -> Result<(), String> {
-    let (tx, rx) = unbounded();
+    let (tx, rx) = bounded(256);
+    let cancelled = Arc::new(AtomicBool::new(false));
     registry
         .0
         .lock()
         .map_err(|_| "Registry unavailable")?
-        .insert(request.session_id.clone(), tx);
+        .insert(request.session_id.clone(), (tx, cancelled.clone()));
     let id = request.session_id.clone();
     let credential_cache = credentials.inner().clone();
     thread::spawn(move || {
-        if let Err(m) = worker(app.clone(), request, rx, credential_cache) {
+        if let Err(m) = worker(app.clone(), request, rx, credential_cache, cancelled) {
             let (k, f) = if let Some(v) = m.strip_prefix("UNKNOWN_HOST_KEY:") {
                 ("unknownHost", Some(v.into()))
             } else if let Some(v) = m.strip_prefix("HOST_KEY_CHANGED:") {
@@ -510,15 +530,16 @@ fn connect_serial(
     registry: State<Registry>,
     request: SerialConnectRequest,
 ) -> Result<(), String> {
-    let (tx, rx) = unbounded();
+    let (tx, rx) = bounded(256);
+    let cancelled = Arc::new(AtomicBool::new(false));
     registry
         .0
         .lock()
         .map_err(|_| "Registry unavailable")?
-        .insert(request.session_id.clone(), tx);
+        .insert(request.session_id.clone(), (tx, cancelled.clone()));
     let id = request.session_id.clone();
     thread::spawn(move || {
-        if let Err(message) = serial_worker(app.clone(), request, rx) {
+        if let Err(message) = serial_worker(app.clone(), request, rx, cancelled) {
             event(&app, &id, "error", None, Some(message), None);
         }
         event(&app, &id, "closed", None, None, None);
@@ -554,8 +575,12 @@ fn send(reg: &State<Registry>, id: &str, c: Command) -> Result<(), String> {
         .map_err(|_| "Registry unavailable")?
         .get(id)
         .ok_or("Session is not running")?
-        .send(c)
-        .map_err(|_| "Session closed".into())
+        .0
+        .try_send(c)
+        .map_err(|error| match error {
+            crossbeam_channel::TrySendError::Full(_) => "INPUT_QUEUE_FULL".into(),
+            crossbeam_channel::TrySendError::Disconnected(_) => "Session closed".into(),
+        })
 }
 #[tauri::command]
 fn terminal_input(
@@ -563,6 +588,9 @@ fn terminal_input(
     session_id: String,
     data: String,
 ) -> Result<(), String> {
+    if data.len() > 22000 {
+        return Err("Input chunk is too large".into());
+    }
     send(
         &registry,
         &session_id,
@@ -588,11 +616,11 @@ fn list_remote_directory(
 }
 #[tauri::command]
 fn close_session(registry: State<Registry>, session_id: String) -> Result<(), String> {
-    let result = send(&registry, &session_id, Command::Close);
-    if let Ok(mut m) = registry.0.lock() {
-        m.remove(&session_id);
+    let mut entries = registry.0.lock().map_err(|_| "Registry unavailable")?;
+    if let Some((_, cancelled)) = entries.remove(&session_id) {
+        cancelled.store(true, Ordering::Relaxed);
     }
-    result
+    Ok(())
 }
 #[tauri::command]
 fn save_credential(

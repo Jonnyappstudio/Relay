@@ -39,18 +39,44 @@ const load = <T,>(key: string, fallback: T): T => {
   try { return JSON.parse(localStorage.getItem(`relay.${key}`) || "null") || fallback; }
   catch { return fallback; }
 };
-const encode = (value: string) => {
-  let raw = "";
-  new TextEncoder().encode(value).forEach(byte => raw += String.fromCharCode(byte));
-  return btoa(raw);
-};
 const decode = (value: string) => Uint8Array.from(atob(value), char => char.charCodeAt(0));
+// All input sources share the same per-session ordering and memory limit.
+const inputQueues = new Map<string, { tail: Promise<void>; bytes: number; closed: boolean }>();
+function sendTerminalInput(sessionId: string, value: string): Promise<void> {
+  let queue = inputQueues.get(sessionId);
+  if (!queue) {
+    queue = { tail: Promise.resolve(), bytes: 0, closed: false };
+    inputQueues.set(sessionId, queue);
+  }
+  const bytes = new TextEncoder().encode(value);
+  if (queue.closed) return Promise.reject(new Error("Session closed"));
+  if (queue.bytes + bytes.length > 1048576) return Promise.reject(new Error("Input queue is full. Wait for the terminal before sending more text."));
+  const current = queue;
+  current.bytes += bytes.length;
+  const task = current.tail.then(async () => {
+    for (let offset = 0; offset < bytes.length; offset += 16384) {
+      const data = btoa(String.fromCharCode(...bytes.subarray(offset, offset + 16384)));
+      while (true) {
+        if (current.closed) throw new Error("Session closed");
+        try {
+          await invoke("terminal_input", { sessionId, data });
+          break;
+        } catch (error) {
+          if (String(error) !== "INPUT_QUEUE_FULL") throw error;
+          await new Promise(resolve => window.setTimeout(resolve, 20));
+        }
+      }
+    }
+  });
+  current.tail = task.catch(() => { current.closed = true; }).finally(() => { current.bytes -= bytes.length; });
+  return task;
+}
+function stopTerminalInput(id: string) {
+  const queue = inputQueues.get(id);
+  if (queue) queue.closed = true;
+  inputQueues.delete(id);
+}
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
-const stripTerminalControls = (value: string) => value
-  .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
-  .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-  .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
-const isSensitivePrompt = (value: string) => /(?:password|passphrase|secret|token|pin|otp|verification code)(?:\s+for\s+[^:]+)?\s*:\s*$/i.test(value);
 const containsSensitiveMaterial = (command: string) => [
   /\b(pass(word)?|passwd|token|secret|api[_-]?key|private[_-]?key)\s*[:=]\s*\S+/i,
   /(^|\s)(--password|--token|--secret|--api-key)(=|\s+)\S+/i,
@@ -84,15 +110,17 @@ function loadSafeCommands() {
     localStorage.setItem("relay.commands", JSON.stringify(commands));
     localStorage.setItem("relay.commandPrivacyVersion", "2");
   }
+  // Keep explicit favorites, but discard automatically captured history.
+  commands = commands.filter(command => !command.tracked || command.favorite === true)
+    .map(({ tracked: _tracked, ...command }) => command);
   return commands;
 }
 
-function TerminalView({ session, visible, reconnect, setStatus, onCommand }: {
+function TerminalView({ session, visible, reconnect, setStatus }: {
   session: Sess;
   visible: boolean;
   reconnect: (replaceChanged: boolean, acceptNew: boolean) => void;
   setStatus: (status: Status) => void;
-  onCommand: (command: string) => void;
 }) {
   const element = useRef<HTMLDivElement>(null);
   const fit = useRef<FitAddon>();
@@ -137,27 +165,20 @@ function TerminalView({ session, visible, reconnect, setStatus, onCommand }: {
       }
     };
 
-    let inputBuffer = "";
-    let recentOutput = "";
-    const recordInput = (data: string) => {
-      for (const character of data) {
-        if (character === "\r" || character === "\n") {
-          const command = inputBuffer.trim();
-          const prompt = recentOutput.replace(/\r/g, "\n").split("\n").at(-1) || "";
-          if (command && !isSensitivePrompt(prompt)) onCommand(command);
-          inputBuffer = "";
-        } else if (character === "\x7f" || character === "\b") {
-          inputBuffer = inputBuffer.slice(0, -1);
-        } else if (character === "\x03" || character === "\x15") {
-          inputBuffer = "";
-        } else if (character >= " " && character !== "\x7f" && !data.startsWith("\x1b")) {
-          inputBuffer += character;
-        }
-      }
-    };
+    let disposed = false;
+    let acceptingInput = false;
+    let failed = false;
+    let inputWarningShown = false;
     const input = terminal.onData(data => {
-      recordInput(data);
-      if (native()) invoke("terminal_input", { sessionId: session.id, data: encode(data) }).catch(() => {});
+      if (!acceptingInput) return;
+      if (native()) {
+        sendTerminalInput(session.id, data).catch(reason => {
+          if (!disposed && !inputWarningShown) {
+            inputWarningShown = true;
+            terminal.writeln(`\r\n\x1b[31mInput was not sent: ${String(reason)}\x1b[0m`);
+          }
+        });
+      }
     });
     const resize = terminal.onResize(size => {
       if (native()) invoke("resize_terminal", { sessionId: session.id, cols: size.cols, rows: size.rows }).catch(() => {});
@@ -169,16 +190,18 @@ function TerminalView({ session, visible, reconnect, setStatus, onCommand }: {
     observer.observe(element.current);
     sendTerminalSize();
     let stop: (() => void) | undefined;
-    const outputDecoder = new TextDecoder();
 
     listen<TermEvent>("terminal-event", ({ payload }) => {
+      if (disposed) return;
       if (payload.sessionId !== session.id) return;
       if (payload.kind === "data" && payload.data) {
         const output = decode(payload.data);
         terminal.write(output);
-        recentOutput = (recentOutput + stripTerminalControls(outputDecoder.decode(output, { stream: true }))).slice(-1000);
       }
       if (payload.kind === "connected") {
+        acceptingInput = true;
+        failed = false;
+        inputWarningShown = false;
         setStatus("connected");
         requestAnimationFrame(() => {
           fitAddon.fit();
@@ -186,14 +209,25 @@ function TerminalView({ session, visible, reconnect, setStatus, onCommand }: {
         });
       }
       if (payload.kind === "error") {
+        failed = true;
+        acceptingInput = false;
         setStatus("error");
         terminal.writeln(`\r\n\x1b[31m${payload.message}\x1b[0m`);
       }
+      if (payload.kind === "closed") {
+        acceptingInput = false;
+        stopTerminalInput(session.id);
+        if (!failed) setStatus("closed");
+      }
       if (payload.kind === "unknownHost") terminal.writeln("\r\n\x1b[33mWaiting for host-key confirmation…\x1b[0m");
       if (payload.kind === "hostKeyChanged") terminal.writeln("\r\n\x1b[31mThe saved host key differs. Review the security prompt.\x1b[0m");
-    }).then(unlisten => stop = unlisten);
+    }).then(unlisten => { if (disposed) unlisten(); else stop = unlisten; });
 
-    return () => { stop?.(); observer.disconnect(); input.dispose(); resize.dispose(); terminal.dispose(); };
+    return () => {
+      disposed = true;
+      stopTerminalInput(session.id);
+      stop?.(); observer.disconnect(); input.dispose(); resize.dispose(); terminal.dispose();
+    };
   }, [session.id]);
 
   useEffect(() => { if (visible) setTimeout(() => fit.current?.fit(), 0); }, [visible]);
@@ -354,16 +388,6 @@ function App() {
   }
 
   function connect(connection: Conn) {
-    const existing = sessions.find(session => session.connection.id === connection.id && session.status !== "closed");
-    if (existing) {
-      setActiveId(existing.id);
-      if (existing.status === "connected" && explorerSupport[existing.id] === "available") {
-        setLeftView("explorer");
-        setExplorerSessionId(existing.id);
-        loadRemoteDirectory(existing.id, explorers[existing.id]?.path || ".");
-      } else setLeftView("connections");
-      return;
-    }
     const session: Sess = { id: crypto.randomUUID(), connection, status: "connecting" };
     setSessions(items => [...items, session]);
     setActiveId(session.id);
@@ -372,6 +396,7 @@ function App() {
   }
 
   async function closeSession(id: string) {
+    stopTerminalInput(id);
     if (native()) await invoke("close_session", { sessionId: id }).catch(() => {});
     const remaining = sessions.filter(session => session.id !== id);
     setSessions(remaining);
@@ -403,10 +428,7 @@ function App() {
     }
     try {
       setActiveId(explorerSession.id);
-      await invoke("terminal_input", {
-        sessionId: explorerSession.id,
-        data: encode(`cd ${shellQuote(explorer.path)}\r`)
-      });
+      await sendTerminalInput(explorerSession.id, `cd ${shellQuote(explorer.path)}\r`);
     } catch (reason) {
       setError(`Could not change the terminal directory: ${String(reason)}`);
     }
@@ -553,7 +575,7 @@ function App() {
   async function runCommand(command: Cmd) {
     if (!active || active.status !== "connected") { setError("Connect a session before running a command."); return; }
     try {
-      await invoke("terminal_input", { sessionId: active.id, data: encode(`${command.command}\r`) });
+      await sendTerminalInput(active.id, `${command.command}\r`);
       const connectionId = active.connection.id;
       setCommands(items => items.map(item => item.id === command.id ? {
         ...item,
@@ -567,28 +589,6 @@ function App() {
 
   const commandUses = (command: Cmd) => active ? command.usesByConnection?.[active.connection.id] || 0 : 0;
 
-  function trackCommand(connectionId: string, commandText: string) {
-    const normalized = commandText.trim();
-    if (!normalized || normalized.length > 1000 || containsSensitiveMaterial(normalized)) return;
-    setCommands(items => {
-      const next = [...items];
-      const index = next.findIndex(command => command.command === normalized && (command.connectionId === connectionId || !command.connectionId));
-      if (index >= 0) {
-        const command = next[index];
-        next[index] = {
-          ...command,
-          uses: command.uses + 1,
-          usesByConnection: { ...command.usesByConnection, [connectionId]: (command.usesByConnection?.[connectionId] || 0) + 1 }
-        };
-      } else {
-        next.push({
-          id: crypto.randomUUID(), name: normalized, command: normalized, uses: 1,
-          usesByConnection: { [connectionId]: 1 }, connectionId, favorite: false, tracked: true
-        });
-      }
-      return next;
-    });
-  }
 
   const visible = (folder: string) => connections.filter(connection => connection.folder === folder && `${connection.name} ${connectionEndpoint(connection)}`.toLowerCase().includes(search.toLowerCase()));
   const move = (id: string, folder: string) => {
@@ -695,6 +695,11 @@ function App() {
   }
 
   const explorerSessions = sessions.filter(session => session.status === "connected" && explorerSupport[session.id] === "available");
+  const sessionLabel = (session: Sess) => {
+    const matching = sessions.filter(item => item.connection.id === session.connection.id);
+    if (matching.length < 2) return session.connection.name;
+    return `${session.connection.name} ${matching.findIndex(item => item.id === session.id) + 1}`;
+  };
   const explorerId = explorerSessionId || activeId;
   const explorerSession = explorerSessions.find(session => session.id === explorerId);
   const explorer = explorerId ? explorers[explorerId] : undefined;
@@ -717,7 +722,7 @@ function App() {
           {renderFolders("")}
         </nav>
       </> : <div className="explorer-panel">
-        <select className="explorer-session" value={explorerSession?.id || ""} onChange={event => { const id = event.target.value; setExplorerSessionId(id); setActiveId(id); loadRemoteDirectory(id, explorers[id]?.path || "."); }}>{explorerSessions.map(session => <option key={session.id} value={session.id}>{session.connection.name}</option>)}</select>
+        <select className="explorer-session" value={explorerSession?.id || ""} onChange={event => { const id = event.target.value; setExplorerSessionId(id); setActiveId(id); loadRemoteDirectory(id, explorers[id]?.path || "."); }}>{explorerSessions.map(session => <option key={session.id} value={session.id}>{sessionLabel(session)}</option>)}</select>
         {explorerSession ? <>
           <div className="explorer-toolbar"><button title="Parent folder" disabled={!explorer || explorer.path === "/"} onClick={() => explorer && loadRemoteDirectory(explorerSession.id, parentDirectory(explorer.path))}>↑</button><code title={explorer?.path}>{explorer?.path || "Loading…"}</code><button title="Refresh" onClick={() => loadRemoteDirectory(explorerSession.id, explorer?.path || ".")}>↻</button></div>
           <button className="open-in-terminal" disabled={!explorer || explorer.loading} onClick={openExplorerPathInTerminal}><span>›_</span> Open this folder in terminal</button>
@@ -729,9 +734,9 @@ function App() {
     </aside>
     {!leftOpen && <button className="reopen l" onClick={() => setLeftOpen(true)}>▰</button>}
     <main>
-      <div className="tabs">{sessions.map(session => <button className={activeId === session.id ? "active" : ""} onClick={() => { setActiveId(session.id); if (leftView === "explorer") { if (explorerSupport[session.id] === "available") { setExplorerSessionId(session.id); loadRemoteDirectory(session.id, explorers[session.id]?.path || "."); } else setLeftView("connections"); } }} key={session.id}>● {session.connection.name} <span onClick={event => { event.stopPropagation(); closeSession(session.id); }}>×</span></button>)}<button onClick={openNewConnection}>＋</button></div>
+      <div className="tabs">{sessions.map(session => <button className={activeId === session.id ? "active" : ""} onClick={() => { setActiveId(session.id); if (leftView === "explorer") { if (explorerSupport[session.id] === "available") { setExplorerSessionId(session.id); loadRemoteDirectory(session.id, explorers[session.id]?.path || "."); } else setLeftView("connections"); } }} key={session.id}>● {sessionLabel(session)} <span onClick={event => { event.stopPropagation(); closeSession(session.id); }}>×</span></button>)}<button onClick={openNewConnection}>＋</button></div>
       <div className="session">●　{active ? <><b>{active.connection.name}</b>　{connectionTypeOf(active.connection) === "serial" ? connectionEndpoint(active.connection) : `${active.connection.user}@${active.connection.host}:${active.connection.port}`}</> : <>No active session</>}<span>{active ? active.status : "Choose a bookmark"}</span></div>
-      <div className="term-stack">{sessions.map(session => <TerminalView key={session.id} session={session} visible={session.id === activeId} reconnect={(replace, accept) => start(session, replace, accept)} setStatus={status => setSessions(items => items.map(item => item.id === session.id ? { ...item, status } : item))} onCommand={command => trackCommand(session.connection.id, command)} />)}</div>
+      <div className="term-stack">{sessions.map(session => <TerminalView key={session.id} session={session} visible={session.id === activeId} reconnect={(replace, accept) => start(session, replace, accept)} setStatus={status => setSessions(items => items.map(item => item.id === session.id ? { ...item, status } : item))} />)}</div>
       <div className="status">●　{active?.status || "Ready"}<span>UTF-8　xterm-256color</span></div>
       {error && <button className="error" onClick={() => setError("")}>{error}　×</button>}
     </main>
@@ -739,7 +744,7 @@ function App() {
       <Title over="This session" title="Command shelf" close={() => setRightOpen(false)} symbol="›" />
       <div className="ctabs"><button className={commandTab === "favorites" ? "active" : ""} onClick={() => setCommandTab("favorites")}>Favorites</button><button className={commandTab === "used" ? "active" : ""} onClick={() => setCommandTab("used")}>Most used</button></div>
       <div className="commands">{[...commands].filter(command => !command.connectionId || command.connectionId === active?.connection.id).filter(command => commandTab === "used" || command.favorite !== false).sort((a,b) => commandTab === "used" ? commandUses(b)-commandUses(a) || a.name.localeCompare(b.name) : a.name.localeCompare(b.name)).map(command => { const sessionUses = commandUses(command); return <article key={command.id}><i>⌁</i><span><b>{command.name}</b><small>{command.command}</small>{commandTab === "used" && <em>{active ? `${sessionUses} run${sessionUses === 1 ? "" : "s"} on ${active.connection.name}` : "Select a connection"}</em>}</span><div className="command-actions"><button title={command.favorite === false ? "Add to favorites" : "Remove from favorites"} onClick={() => setCommands(items => items.map(item => item.id === command.id ? { ...item, favorite: item.favorite === false } : item))}>{command.favorite === false ? "☆" : "★"}</button><button title="Edit command" onClick={() => setCommandDialog({ command })}>✎</button><button title="Run command" disabled={!active || active.status !== "connected"} onClick={() => runCommand(command)}>▶</button></div></article>; })}</div>
-      {!commands.filter(command => !command.connectionId || command.connectionId === active?.connection.id).some(command => commandTab === "used" || command.favorite !== false) && <div className="commands-empty"><b>{commandTab === "favorites" ? "No favorites yet" : "No commands tracked yet"}</b><span>{commandTab === "used" ? "Commands you run on this connection will appear here." : "Save a command to start building your shelf."}</span></div>}
+      {!commands.filter(command => !command.connectionId || command.connectionId === active?.connection.id).some(command => commandTab === "used" || command.favorite !== false) && <div className="commands-empty"><b>{commandTab === "favorites" ? "No favorites yet" : "No saved commands yet"}</b><span>{commandTab === "used" ? "Save commands here; Most used counts runs from the shelf for this connection." : "Save a command to start building your shelf."}</span></div>}
       <button className="save" onClick={() => setCommandDialog({})}>＋ Save a command</button>
     </aside>
     {!rightOpen && <button className="reopen r" onClick={() => setRightOpen(true)}>⌁</button>}
