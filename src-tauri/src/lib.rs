@@ -253,6 +253,26 @@ fn ssh_would_block(error: &ssh2::Error) -> bool {
     matches!(error.code(), ErrorCode::Session(-37))
 }
 
+#[cfg(test)]
+mod ssh_compatibility_tests {
+    use ssh2::{MethodType, Session};
+
+    #[test]
+    fn supports_modern_openssh_key_exchange_and_host_keys() {
+        let session = Session::new().unwrap();
+        let kex = session.supported_algs(MethodType::Kex).unwrap();
+        assert!(
+            kex.contains(&"curve25519-sha256"),
+            "SSH backend must support Curve25519 for updated VMs; available: {kex:?}"
+        );
+        let host_keys = session.supported_algs(MethodType::HostKey).unwrap();
+        assert!(
+            host_keys.contains(&"ssh-ed25519"),
+            "SSH backend must support Ed25519 host keys; available: {host_keys:?}"
+        );
+    }
+}
+
 fn authenticated_session(
     r: &ConnectRequest,
     credentials: &CredentialCache,

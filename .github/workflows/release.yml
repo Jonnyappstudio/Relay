@@ -58,6 +58,10 @@ jobs:
       - name: Set release version
         run: node scripts/set-version.mjs "${{ github.event_name == 'push' && github.ref_name || inputs.version }}"
 
+      - name: Check SSH compatibility
+        working-directory: src-tauri
+        run: cargo test --locked --lib --target ${{ matrix.target }}
+
       - name: Build installers and publish release
         uses: tauri-apps/tauri-action@v1
         env:
